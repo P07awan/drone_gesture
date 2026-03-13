@@ -46,10 +46,54 @@ class PoseProcessor:
 
         # 4. Prediction Smoothing (Per-Person ID)
         self.buffers = {} 
+        self.last_predictions = {}
+        self.command_stability = {}
         
         self.gesture_names = {
             0: "ARM", 1: "TAKEOFF", 2: "STOP", 3: "SWARM", 4: "NO_GESTURE", 5: "NAMASTE"
         }
+
+    def get_last_prediction(self, tracker_id):
+        return self.last_predictions.get(tracker_id, {"label": "N/A", "confidence": 0.0})
+
+    def _softmax(self, values):
+        shifted = values - np.max(values)
+        exp_values = np.exp(shifted)
+        total = np.sum(exp_values)
+        if total <= 0:
+            return np.ones_like(values) / len(values)
+        return exp_values / total
+
+    def detect_namaste_pose(self, pose_landmarks):
+        lm = pose_landmarks.landmark
+
+        lw = lm[self.mp_pose.PoseLandmark.LEFT_WRIST.value]
+        rw = lm[self.mp_pose.PoseLandmark.RIGHT_WRIST.value]
+        ls = lm[self.mp_pose.PoseLandmark.LEFT_SHOULDER.value]
+        rs = lm[self.mp_pose.PoseLandmark.RIGHT_SHOULDER.value]
+        lh = lm[self.mp_pose.PoseLandmark.LEFT_HIP.value]
+        rh = lm[self.mp_pose.PoseLandmark.RIGHT_HIP.value]
+
+        min_vis = min(lw.visibility, rw.visibility, ls.visibility, rs.visibility)
+        if min_vis < 0.20:
+            return False, 0.0
+
+        wrist_dist = float(np.hypot(lw.x - rw.x, lw.y - rw.y))
+        wrist_mid_x = (lw.x + rw.x) / 2.0
+        wrist_mid_y = (lw.y + rw.y) / 2.0
+
+        shoulder_mid_x = (ls.x + rs.x) / 2.0
+        shoulder_mid_y = (ls.y + rs.y) / 2.0
+        hip_mid_y = (lh.y + rh.y) / 2.0
+
+        close_wrists = wrist_dist < 0.20
+        centered_on_torso = abs(wrist_mid_x - shoulder_mid_x) < 0.22
+        chest_band = (shoulder_mid_y - 0.20) <= wrist_mid_y <= (hip_mid_y + 0.12)
+
+        close_score = max(0.0, 1.0 - (wrist_dist / 0.28))
+        score = 0.7 * close_score + 0.3 * (1.0 if chest_band else 0.0)
+
+        return (close_wrists and (centered_on_torso or chest_band)), float(min(1.0, score))
         
 
     def extract_features_with_flip(self, landmarks, roi_bbox, frame_shape):
@@ -103,10 +147,12 @@ class PoseProcessor:
             features = self.scaler.transform(features)
         return features
 
-    def process_roi(self, frame, roi_bbox, tracker_id=999):
+    def process_roi(self, frame, roi_bbox, tracker_id=999, mode="lock"):
         """
         Processes the pilot's ROI using MediaPipe Pose.
-        Returns: crop, landmarks, and gesture label (with per-ID smoothing).
+        Returns: crop, landmarks, and gesture label.
+        mode='lock'   -> permissive NAMASTE detection for pilot lock.
+        mode='command'-> strict gesture acceptance to avoid false commands.
         """
         x1, y1, x2, y2 = roi_bbox
         h, w = frame.shape[:2]
@@ -114,6 +160,7 @@ class PoseProcessor:
         
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0:
+            self.last_predictions[tracker_id] = {"label": "NO_CROP", "confidence": 0.0}
             return crop, None, "None"
             
         # Flip crop to match training (Horizontal mirror)
@@ -126,6 +173,8 @@ class PoseProcessor:
         
         gesture_label = "None"
         if result.pose_landmarks:
+            is_namaste_pose, namaste_score = self.detect_namaste_pose(result.pose_landmarks)
+
             # Re-map landmarks back to full frame
             # Since we flipped the crop, result.pose_landmarks.landmark[i].x is flipped.
             # We don't really need to un-flip them if the model was trained on flipped images.
@@ -148,27 +197,69 @@ class PoseProcessor:
             if self.net:
                 self.net.setInput(features.astype(np.float32))
                 output = self.net.forward()[0] # cv2 dnn returns [1, 6] usually
+                probs = self._softmax(output.astype(np.float32))
                 
-                confidence = np.max(output)
-                pred = np.argmax(output)
+                confidence = float(np.max(probs))
+                pred = int(np.argmax(probs))
+                second_best = float(np.partition(probs, -2)[-2]) if probs.shape[0] > 1 else 0.0
+                margin = confidence - second_best
+                pred_name = self.gesture_names.get(pred, "???")
+                self.last_predictions[tracker_id] = {
+                    "label": pred_name,
+                    "confidence": confidence,
+                    "margin": float(margin),
+                    "mode": mode
+                }
                 
                 # Active debugging for User
                 if confidence > 0.4: # Log low confidence too
-                     pred_name = self.gesture_names.get(pred, "???")
-                     print(f"[GESTURE DBG] ID {tracker_id}: {pred_name} (Conf: {confidence:.2f})")
-                
-                if tracker_id not in self.buffers:
-                    self.buffers[tracker_id] = deque(maxlen=5)
-                
-                if confidence > 0.75:
-                    self.buffers[tracker_id].append(pred)
-                    if len(self.buffers[tracker_id]) >= 3:
-                        final_pred = max(set(self.buffers[tracker_id]), key=list(self.buffers[tracker_id]).count)
-                        gesture_label = self.gesture_names.get(final_pred, "NO_GESTURE")
-                    else:
+                     print(f"[GESTURE DBG] ID {tracker_id}: {pred_name} (Conf: {confidence:.2f}, M:{margin:.2f})")
+
+                if mode == "lock":
+                    # Allow lock-gesture (NAMASTE) to trigger with lower confidence in lock mode.
+                    if pred == 5 and confidence >= 0.32 and margin >= 0.03:
+                        gesture_label = "NAMASTE"
+                    elif confidence >= 0.70 and margin >= 0.10:
                         gesture_label = self.gesture_names.get(pred, "NO_GESTURE")
+                    else:
+                        gesture_label = "NO_GESTURE"
                 else:
-                    gesture_label = "NO_GESTURE"
+                    # Strict command mode to prevent "rounding" to wrong gestures.
+                    if tracker_id not in self.command_stability:
+                        self.command_stability[tracker_id] = {"pred": None, "count": 0}
+
+                    allowed_command_preds = {0, 1, 2, 3}
+                    is_strong_command = (
+                        pred in allowed_command_preds
+                        and confidence >= 0.86
+                        and margin >= 0.20
+                    )
+
+                    if is_strong_command:
+                        state = self.command_stability[tracker_id]
+                        if state["pred"] == pred:
+                            state["count"] += 1
+                        else:
+                            state["pred"] = pred
+                            state["count"] = 1
+
+                        gesture_label = self.gesture_names.get(pred, "NO_GESTURE") if state["count"] >= 2 else "NO_GESTURE"
+                    else:
+                        self.command_stability[tracker_id] = {"pred": None, "count": 0}
+                        gesture_label = "NO_GESTURE"
+
+            # Fallback lock gesture from geometry if classifier misses NAMASTE.
+            if mode == "lock" and is_namaste_pose:
+                gesture_label = "NAMASTE"
+                self.last_predictions[tracker_id] = {
+                    "label": "NAMASTE_HEUR",
+                    "confidence": float(max(namaste_score, self.last_predictions.get(tracker_id, {}).get("confidence", 0.0))),
+                    "margin": self.last_predictions.get(tracker_id, {}).get("margin", 0.0),
+                    "mode": mode
+                }
+
+        if tracker_id not in self.last_predictions:
+            self.last_predictions[tracker_id] = {"label": "NO_POSE", "confidence": 0.0}
                 
         return crop, result.pose_landmarks, gesture_label
 

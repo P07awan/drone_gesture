@@ -85,7 +85,8 @@ class PilotTracker:
         
         self.pilot_id = None
         self.last_seen_time = time.time()
-        self.lost_track_timeout = 1.5 # ~30 frames at 20fps
+        self.lost_track_timeout = 0.8
+        self.active_disappear_threshold = 8
         
         self.tracker = SimpleCentroidTracker(max_disappeared=30)
         self.pilot_histogram = None
@@ -122,7 +123,15 @@ class PilotTracker:
         tracked_objects = self.tracker.update(valid_bboxes)
         
         # Convert dictionary to list of dicts for easier processing
-        tracked_list = [{"id": obj_id, "bbox": obj_data[1]} for obj_id, obj_data in tracked_objects.items()]
+        tracked_list = []
+        for obj_id, obj_data in tracked_objects.items():
+            disappeared = self.tracker.disappeared.get(obj_id, 0)
+            tracked_list.append({
+                "id": obj_id,
+                "bbox": obj_data[1],
+                "disappeared": disappeared,
+                "active": disappeared <= self.active_disappear_threshold
+            })
         return tracked_list, frame
         
     def get_pilot_roi(self, tracked_objects, frame, crowd_gesture_data=None):
@@ -131,14 +140,19 @@ class PilotTracker:
         Identifies a new pilot based on a sustained "NAMASTE" gesture.
         """
         if len(tracked_objects) == 0:
+            if self.pilot_id is not None:
+                print("[FAILSAFE] Locked Pilot left frame. Re-entering Search Mode.")
+                self.pilot_id = None
             return None, False
+
+        active_tracked_objects = [obj for obj in tracked_objects if obj.get("active", True)]
             
         # Initial lock-on if pilot_id is None
         if self.pilot_id is None:
             if crowd_gesture_data is None:
                 return None, False
                 
-            active_ids = {obj['id'] for obj in tracked_objects}
+            active_ids = {obj['id'] for obj in active_tracked_objects}
             # Cleanup for lost IDs
             for lost_id in list(self.gesture_start_times.keys()):
                 if lost_id not in active_ids:
@@ -146,11 +160,12 @@ class PilotTracker:
                     if lost_id in self.gesture_grace_counters:
                         del self.gesture_grace_counters[lost_id]
 
-            for obj in tracked_objects:
+            for obj in active_tracked_objects:
                 obj_id = obj['id']
                 bbox = obj['bbox']
                 
-                if obj_id in crowd_gesture_data and crowd_gesture_data[obj_id] == "NAMASTE":
+                gesture_name = str(crowd_gesture_data.get(obj_id, "")).strip().upper()
+                if gesture_name in {"NAMASTE", "NAMSTE"}:
                     if obj_id not in self.gesture_start_times:
                         self.gesture_start_times[obj_id] = time.time()
                         self.gesture_grace_counters[obj_id] = 0
@@ -172,10 +187,10 @@ class PilotTracker:
                         if self.gesture_grace_counters[obj_id] % 10 == 0:
                             print(f"[TRACKER] Tracking NAMASTE for {obj_id}: {elapsed:.1f}/5s")
                 else:
-                    # Grace period: allow 10 frames of failure before resetting
+                    # Grace period: allow short breaks before resetting
                     if obj_id in self.gesture_start_times:
                         self.gesture_grace_counters[obj_id] = self.gesture_grace_counters.get(obj_id, 0) + 1
-                        if self.gesture_grace_counters[obj_id] > 10:
+                        if self.gesture_grace_counters[obj_id] > 25:
                             print(f"[TRACKER] NAMASTE broken for {obj_id}. Resetting timer.")
                             del self.gesture_start_times[obj_id]
                             del self.gesture_grace_counters[obj_id]
@@ -186,7 +201,7 @@ class PilotTracker:
             return None, False
 
         # If already locked, find the pilot in current frame
-        for obj in tracked_objects:
+        for obj in active_tracked_objects:
             if obj['id'] == self.pilot_id:
                 # Anti-Swap Prevention via Histograms
                 current_hist = self.extract_histogram(frame, obj['bbox'])
@@ -205,8 +220,8 @@ class PilotTracker:
                 
         # Pilot lost logic
         time_lost = time.time() - self.last_seen_time
-        if time_lost > self.lost_track_timeout:
-            print(f"[FAILSAFE] Locked Pilot lost for {time_lost:.1f}s. Re-entering Search Mode.")
+        if time_lost >= self.lost_track_timeout:
+            print(f"[FAILSAFE] Locked Pilot left active frame. Re-entering Search Mode.")
             self.pilot_id = None
             
         return None, False

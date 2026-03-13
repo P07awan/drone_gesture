@@ -5,7 +5,7 @@ import time
 class ThreadedCamera:
     """
     Captures frames in a separate thread to prevent blocking the main CV pipeline.
-    Optimized for Raspberry Pi 5.
+    Optimized for Raspberry 
     """
     def __init__(self, src=0, width=640, height=480):
         self.src = src

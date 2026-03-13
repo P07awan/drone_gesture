@@ -11,13 +11,22 @@ import os
 
 def main():
     print("=== Antigravity Pilot-Centric Drone Control System ===")
+
+    project_root = os.path.dirname(os.path.abspath(__file__))
     
     # 1. Start Camera Frame Pre-processing (640x480)
     cam = ThreadedCamera(src=0, width=640, height=480)
     time.sleep(1) # Camera warmup
     
     # PERFORMANCE OPTIMIZATION: Check for NCNN folder first for Pi 5 speed
-    model_path = "yolov8n_ncnn_model" if os.path.exists("yolov8n_ncnn_model") else "yolov8n.pt"
+    ncnn_model_dir = os.path.join(project_root, "yolov8n_ncnn_model")
+    ncnn_param = os.path.join(ncnn_model_dir, "model.ncnn.param")
+    ncnn_bin = os.path.join(ncnn_model_dir, "model.ncnn.bin")
+    yolov8_pt = os.path.join(project_root, "yolov8n.pt")
+    gesture_model_path = os.path.join(project_root, "gesture_model1.tflite")
+    scaler_path = os.path.join(project_root, "scaler.save")
+
+    model_path = ncnn_model_dir if os.path.exists(ncnn_param) and os.path.exists(ncnn_bin) else yolov8_pt
     
     # 2. Init YOLOv8n (Standard or NCNN)
     detector = PersonDetector(model_path=model_path, input_size=(640, 640))
@@ -26,7 +35,7 @@ def main():
     tracker = PilotTracker(frame_height=480, min_height_ratio=0.15)
     
     # 4. Init MediaPipe Pose (Lite model on Pi 5)
-    pose_processor = PoseProcessor()
+    pose_processor = PoseProcessor(model_path=gesture_model_path, scaler_path=scaler_path)
     
     # 5. Init Drone Commander (MAVLink logic)
     commander = DroneCommander(mode="mock")
@@ -43,8 +52,6 @@ def main():
     last_scores = []
     
     last_pilot_id = None
-    last_lock_time = 0
-    COMMAND_HOLD_TIME = 5.0 # Seconds to wait after lock before accepting flight commands
 
     try:
         while True:
@@ -61,7 +68,7 @@ def main():
                 bboxes, scores = detector.detect(frame)
                 last_bboxes, last_scores = bboxes, scores
             else:
-                bboxes, scores = [], []
+                bboxes, scores = last_bboxes, last_scores
                 
             # Step 3: ByteTrack Pilot Identification
             tracked_objs, frame = tracker.update(frame, bboxes, scores)
@@ -77,7 +84,9 @@ def main():
             if tracker.pilot_id is None:
                 # 1. First Pass: Gather all gestures
                 for obj in tracked_objs:
-                    _, _, gesture = pose_processor.process_roi(frame, obj['bbox'], tracker_id=obj['id'])
+                    if not obj.get('active', True):
+                        continue
+                    _, _, gesture = pose_processor.process_roi(frame, obj['bbox'], tracker_id=obj['id'], mode="lock")
                     if gesture != "None" and gesture != "NO_GESTURE":
                         crowd_gestures[obj['id']] = gesture
 
@@ -86,6 +95,8 @@ def main():
 
                 # 3. Second Pass: Draw search UI
                 for obj in tracked_objs:
+                    if not obj.get('active', True):
+                        continue
                     gesture = crowd_gestures.get(obj['id'], "None")
                     rx1, ry1, rx2, ry2 = obj['bbox']
                     
@@ -93,13 +104,17 @@ def main():
                         cv2.rectangle(display_frame, (rx1, ry1), (rx2, ry2), (0, 255, 0), 1)
                         cv2.putText(display_frame, f"G: {gesture}", (rx1, ry1-10), 
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
-                        
-                        # Show LOCKING progress correctly now!
-                        if 'lock_progress' in obj:
-                            progress = obj['lock_progress']
-                            # MOVE TO TOP for visibility: (rx1, ry1-30)
-                            cv2.putText(display_frame, f"LOCKING: {max(0, 5.0 - progress):.1f}s", (rx1, ry1-30), 
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+                    dbg = pose_processor.get_last_prediction(obj['id'])
+                    cv2.putText(display_frame, f"DBG: {dbg['label']} {dbg['confidence']:.2f}", (rx1, ry1-45),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+                    # Show LOCKING countdown whenever timer has started,
+                    # including grace frames where gesture may flicker.
+                    if 'lock_progress' in obj:
+                        progress = obj['lock_progress']
+                        cv2.putText(display_frame, f"LOCKING: {max(0, 5.0 - progress):.1f}s", (rx1, ry1-30), 
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
                 
                 cv2.putText(display_frame, "SEARCHING FOR MASTER (Hold NAMASTE 5s)", (10, 30), 
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 165, 255), 2)
@@ -112,8 +127,6 @@ def main():
                 if tracker.pilot_id != last_pilot_id:
                     print(f"[SYSTEM] Pilot {tracker.pilot_id} LOCKED.")
                     last_pilot_id = tracker.pilot_id
-                    current_command_gesture = "None"
-                    command_gesture_start = 0
 
                 x1, y1, x2, y2 = pilot_bbox
                 cv2.rectangle(display_frame, (x1, y1), (x2, y2), (255, 0, 0), 4) # Thick Blue
@@ -121,29 +134,20 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 0, 0), 2)
                 
                 # ROI Cropping & Gesture Recognition
-                crop, pose_lms, gesture = pose_processor.process_roi(frame, pilot_bbox, tracker_id=tracker.pilot_id)
+                crop, pose_lms, gesture = pose_processor.process_roi(frame, pilot_bbox, tracker_id=tracker.pilot_id, mode="command")
                 if pose_lms:
                     display_frame = pose_processor.draw_landmarks(display_frame, pose_lms, pilot_bbox)
+
+                dbg = pose_processor.get_last_prediction(tracker.pilot_id)
+                cv2.putText(display_frame, f"DBG: {dbg['label']} {dbg['confidence']:.2f}", (x1, max(20, y1-35)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 
-                # Step 5: Command Translation with SUSTAIN (Matches user 5s request)
-                SUSTAIN_TIME = 5.0 
-                
+                # Step 5: Command translation (accepted immediately after lock)
                 if gesture != "None" and gesture != "NO_GESTURE":
-                    if gesture != current_command_gesture:
-                        current_command_gesture = gesture
-                        command_gesture_start = time.time()
-                    
-                    elapsed = time.time() - command_gesture_start
-                    if elapsed >= SUSTAIN_TIME:
-                        cmd_state = commander.parse_gestures(gesture)
-                        cv2.putText(display_frame, f"CMD: {cmd_state}", (10, 30), 
-                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-                    else:
-                        cmd_state = "SUSTAIN..."
-                        cv2.putText(display_frame, f"{gesture}: {SUSTAIN_TIME - elapsed:.1f}s", (10, 30), 
-                                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 165, 255), 2)
+                    cmd_state = commander.parse_gestures(gesture)
+                    cv2.putText(display_frame, f"CMD: {cmd_state}", (10, 30), 
+                                cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
                 else:
-                    current_command_gesture = "None"
                     cmd_state = commander.parse_gestures("STOP")
                     cv2.putText(display_frame, "ACTIVE (No Gesture)", (10, 30), 
                                 cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)

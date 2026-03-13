@@ -30,6 +30,9 @@ Refer to `requirements.txt` for the needed Python packages:
 *   `ncnn`
 *   `numpy`
 *   `pymavlink`
+*    joblib
+*    scipy
+*    ultralytics
 
 ## Running the Application
 
